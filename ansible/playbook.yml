@@ -1,0 +1,38 @@
+---
+- name: Deploy the Lost & Found portal
+  hosts: local
+  gather_facts: false
+
+  vars:
+    project_dir: "{{ playbook_dir }}/.."
+    image: lost-found:1.0
+    # Named on purpose, so the playbook can never deploy to the wrong cluster.
+    kube_context: docker-desktop
+    portal_name: Campus Lost & Found
+
+  tasks:
+    - name: Check the Kubernetes cluster is reachable
+      ansible.builtin.command: kubectl --context {{ kube_context }} cluster-info
+      changed_when: false
+
+    - name: Build the Docker image
+      ansible.builtin.command: docker build -t {{ image }} "{{ project_dir }}/app"
+
+    - name: Apply the app configuration
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} apply -f -
+        stdin: "{{ lookup('ansible.builtin.template', 'configmap.yaml.j2') }}"
+
+    - name: Apply the storage, deployment and service
+      ansible.builtin.command: kubectl --context {{ kube_context }} apply -f "{{ project_dir }}/k8s"
+
+    - name: Restart the app to load the new image and configuration
+      ansible.builtin.command: kubectl --context {{ kube_context }} rollout restart deployment/lost-found
+
+    - name: Wait for the app to be ready
+      ansible.builtin.command: kubectl --context {{ kube_context }} rollout status deployment/lost-found --timeout=120s
+      changed_when: false
+
+    - name: Show where the app is running
+      ansible.builtin.debug:
+        msg: "Lost & Found portal is running at http://localhost:30080"

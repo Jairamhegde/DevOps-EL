@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% block content %}
+<form class="filters" method="get">
+  <input type="search" name="q" value="{{ search }}" placeholder="Search name, description or location" aria-label="Search">
+  <select name="type" aria-label="Item type">
+    <option value="">All items</option>
+    <option value="lost" {% if item_type == "lost" %}selected{% endif %}>Lost</option>
+    <option value="found" {% if item_type == "found" %}selected{% endif %}>Found</option>
+  </select>
+  <button type="submit">Search</button>
+</form>
+
+{% for item in items %}
+<article class="item {% if item.resolved %}resolved{% endif %}">
+  <div class="item-title">
+    <span class="tag {{ item.type }}">{{ item.type }}</span>
+    <h2>{{ item.name }}</h2>
+  </div>
+  <p>{{ item.description }}</p>
+  <p class="details">{{ item.location }} · {{ item.created_at[:10] }} · Contact: {{ item.contact }}</p>
+  {% if item.resolved %}
+  <p class="details"><strong>Returned to owner</strong></p>
+  {% else %}
+  <form method="post" action="{{ url_for('resolve', item_id=item.id) }}">
+    <button class="secondary" type="submit">Mark as returned</button>
+  </form>
+  {% endif %}
+</article>
+{% else %}
+<p class="empty">No items found.</p>
+{% endfor %}
+{% endblock %}
