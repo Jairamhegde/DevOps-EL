@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block width %}narrow{% endblock %}
+{% block content %}
+<div class="page-head">
+  <h1>Your profile</h1>
+  <p>You sign in with your email. Your phone number is optional and is shown on your posts so people can contact you. Without one, your email is shown instead.</p>
+</div>
+{% if error %}<p class="error" role="alert" style="margin:0 0 24px">{{ error }}</p>{% endif %}
+<form class="report" method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label>Email (used to sign in)
+    <input type="email" value="{{ user['email'] }}" disabled>
+  </label>
+  <label>Your name
+    <input name="name" value="{{ form.name }}" maxlength="100" required>
+  </label>
+  <label>Phone number
+    <input type="tel" name="phone" value="{{ form.phone }}" maxlength="30" placeholder="+91 98765 43210">
+  </label>
+  <button type="submit">Save profile</button>
+</form>
+{% endblock %}

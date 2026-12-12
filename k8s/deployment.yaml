@@ -27,6 +27,13 @@ spec:
             - configMapRef:
                 name: lost-found-config
                 optional: true
+          env:
+            # Signs login sessions. Created by the Ansible playbook, never stored in Git.
+            - name: SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: lost-found-secret
+                  key: SECRET_KEY
           volumeMounts:
             - name: data
               mountPath: /data

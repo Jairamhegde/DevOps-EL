@@ -9,6 +9,8 @@
     # Named on purpose, so the playbook can never deploy to the wrong cluster.
     kube_context: docker-desktop
     portal_name: Campus Lost & Found
+    # Comma-separated emails that become admins when they register, e.g. the security desk.
+    admin_emails: ""
 
   tasks:
     - name: Check the Kubernetes cluster is reachable
@@ -17,6 +19,19 @@
 
     - name: Build the Docker image
       ansible.builtin.command: docker build -t {{ image }} "{{ project_dir }}/app"
+
+    - name: Check whether the session secret already exists
+      ansible.builtin.command: kubectl --context {{ kube_context }} get secret lost-found-secret
+      register: secret_check
+      failed_when: false
+      changed_when: false
+
+    # Created once and kept, so users stay logged in across deployments.
+    - name: Create the session secret
+      ansible.builtin.command: >
+        kubectl --context {{ kube_context }} create secret generic lost-found-secret
+        --from-literal=SECRET_KEY={{ lookup('ansible.builtin.password', '/dev/null chars=ascii_letters,digits length=48') }}
+      when: secret_check.rc != 0
 
     - name: Apply the app configuration
       ansible.builtin.command:

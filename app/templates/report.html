@@ -1,26 +1,33 @@
 {% extends "base.html" %}
+{% block width %}narrow{% endblock %}
 {% block content %}
-<h1>Report an item</h1>
-{% if error %}<p class="error">{{ error }}</p>{% endif %}
+{% set found = item_type == "found" %}
+<div class="page-head">
+  <h1>{{ "Report a found item" if found else "Report a lost item" }}</h1>
+  {% if found %}<p>Tell us where the owner can collect it. Your profile contact details are shown on the post.</p>{% endif %}
+</div>
+{% if error %}<p class="error" role="alert" style="margin:0 0 24px">{{ error }}</p>{% endif %}
 <form class="report" method="post">
-  <label>I have
-    <select name="type" required>
-      <option value="lost" {% if form.type == "lost" %}selected{% endif %}>Lost this item</option>
-      <option value="found" {% if form.type == "found" %}selected{% endif %}>Found this item</option>
-    </select>
-  </label>
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <label>Item name
     <input name="name" value="{{ form.name }}" maxlength="100" required>
   </label>
   <label>Description
     <textarea name="description" rows="4" maxlength="500" required>{{ form.description }}</textarea>
   </label>
-  <label>Location
+  <label>{{ "Where did you find it?" if found else "Where did you lose it?" }}
     <input name="location" value="{{ form.location }}" maxlength="100" required>
   </label>
-  <label>Contact (email or phone)
-    <input name="contact" value="{{ form.contact }}" maxlength="100" required>
+  {% if found %}
+  <hr>
+  <label>Where can the owner collect it? (e.g. hostel room, security desk)
+    <input name="collect_at" value="{{ form.collect_at }}" maxlength="100" required>
   </label>
+  {% endif %}
+  <p class="alt">
+    {% if user['phone'] %}People will contact you on {{ user['phone'] }}.
+    {% else %}You have no phone number saved, so your email will be shown. <a href="{{ url_for('profile') }}">Add a number in your profile</a>.{% endif %}
+  </p>
   <button type="submit">Submit report</button>
 </form>
 {% endblock %}

@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block width %}narrow{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Create an account</h1></div>
+{% if error %}<p class="error" role="alert" style="margin:0 0 24px">{{ error }}</p>{% endif %}
+<form class="report" method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <label>Your name
+    <input name="name" value="{{ form.name }}" maxlength="100" required autofocus>
+  </label>
+  <label>Email
+    <input type="email" name="email" value="{{ form.email }}" maxlength="100" required>
+  </label>
+  <label>Phone number (optional, shown on your posts so people can call you)
+    <input type="tel" name="phone" value="{{ form.phone }}" maxlength="30">
+  </label>
+  <label>Password (at least 8 characters)
+    <input type="password" name="password" minlength="8" required>
+  </label>
+  <button type="submit">Register</button>
+  <p class="alt">Already registered? <a href="{{ url_for('login') }}">Log in</a></p>
+</form>
+{% endblock %}

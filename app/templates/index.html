@@ -1,32 +1,51 @@
 {% extends "base.html" %}
 {% block content %}
-<form class="filters" method="get">
-  <input type="search" name="q" value="{{ search }}" placeholder="Search name, description or location" aria-label="Search">
-  <select name="type" aria-label="Item type">
-    <option value="">All items</option>
-    <option value="lost" {% if item_type == "lost" %}selected{% endif %}>Lost</option>
-    <option value="found" {% if item_type == "found" %}selected{% endif %}>Found</option>
-  </select>
-  <button type="submit">Search</button>
-</form>
-
-{% for item in items %}
-<article class="item {% if item.resolved %}resolved{% endif %}">
-  <div class="item-title">
-    <span class="tag {{ item.type }}">{{ item.type }}</span>
-    <h2>{{ item.name }}</h2>
+<section class="board-head">
+  <h1>Find what you lost.<br>Return what you found.</h1>
+  <div class="filters">
+    <form method="get">
+      <input type="hidden" name="type" value="{{ item_type }}">
+      <input type="search" name="q" value="{{ search }}" placeholder="Search by name, description or place" aria-label="Search">
+      <button type="submit">Search</button>
+    </form>
+    <div class="tabs" role="group" aria-label="Filter by type">
+      <a class="tab" href="{{ url_for('index', q=search or None) }}" {% if not item_type %}aria-current="true"{% endif %}>All</a>
+      <a class="tab" href="{{ url_for('index', type='lost', q=search or None) }}" {% if item_type == 'lost' %}aria-current="true"{% endif %}>Lost</a>
+      <a class="tab" href="{{ url_for('index', type='found', q=search or None) }}" {% if item_type == 'found' %}aria-current="true"{% endif %}>Found</a>
+    </div>
   </div>
-  <p>{{ item.description }}</p>
-  <p class="details">{{ item.location }} · {{ item.created_at[:10] }} · Contact: {{ item.contact }}</p>
-  {% if item.resolved %}
-  <p class="details"><strong>Returned to owner</strong></p>
-  {% else %}
-  <form method="post" action="{{ url_for('resolve', item_id=item.id) }}">
-    <button class="secondary" type="submit">Mark as returned</button>
-  </form>
-  {% endif %}
-</article>
+</section>
+
+<section class="items">
+{% for item in items %}
+  <article class="item {% if item.resolved %}resolved{% endif %}">
+    <div class="item-main">
+      <span class="tag {{ item.type }}">{{ item.type }}</span>
+      <h2>{{ item.name }}</h2>
+      <p>{{ item.description }}</p>
+      <p class="meta">{{ item.location }} &middot; {{ item.created_at[:10] }}</p>
+    </div>
+    <div class="item-side">
+      {% if user %}
+        <span class="label">{% if item.type == "found" and (item.owner_name or item.reporter_name) %}Found by {{ item.owner_name or item.reporter_name }}{% else %}Contact{% endif %}</span>
+        <span class="contact">{{ item.owner_phone or item.owner_email or item.contact }}</span>
+        {% if item.type == "found" and item.collect_at %}<p>Collect from: {{ item.collect_at }}</p>{% endif %}
+      {% else %}
+        <p><a href="{{ url_for('login') }}">Log in</a> to see contact details.</p>
+      {% endif %}
+      {% if item.resolved %}
+        <span class="done">{{ "Resolved" if item.type == "found" else "Received" }}</span>
+      {% elif can_manage(item) %}
+        <form method="post" action="{{ url_for('resolve', item_id=item.id) }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button class="outline" type="submit">{{ "Mark as resolved" if item.type == "found" else "Mark as received" }}</button>
+        </form>
+      {% endif %}
+    </div>
+  </article>
 {% else %}
-<p class="empty">No items found.</p>
+  <p class="empty">No items found.</p>
 {% endfor %}
+</section>
+<div style="height:72px"></div>
 {% endblock %}

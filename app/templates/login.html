@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block width %}narrow{% endblock %}
+{% block content %}
+<div class="page-head"><h1>Log in</h1></div>
+{% if error %}<p class="error" role="alert" style="margin:0 0 24px">{{ error }}</p>{% endif %}
+<form class="report" method="post">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <input type="hidden" name="next" value="{{ next_url }}">
+  <label>Email
+    <input type="email" name="email" value="{{ form.email }}" maxlength="100" required autofocus>
+  </label>
+  <label>Password
+    <input type="password" name="password" required>
+  </label>
+  <button type="submit">Log in</button>
+  <p class="alt">No account? <a href="{{ url_for('register') }}">Register</a></p>
+</form>
+{% endblock %}
