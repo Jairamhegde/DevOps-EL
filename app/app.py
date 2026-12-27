@@ -2,23 +2,94 @@ import functools
 import os
 import secrets
 import sqlite3
+import time
 
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
 
 # All settings come from the environment, so Docker and Kubernetes can change them.
+# With DATABASE_URL set (Kubernetes) the app uses PostgreSQL, so many replicas can share one database.
+# Without it (local runs, tests) the app falls back to a SQLite file at DB_PATH.
+DATABASE_URL = os.environ.get("DATABASE_URL", "")
+USE_PG = DATABASE_URL.startswith("postgres")
 DB_PATH = os.environ.get("DB_PATH", "data/lost_found.db")
 PORTAL_NAME = os.environ.get("PORTAL_NAME", "Campus Lost & Found")
 # Accounts with these emails become admins (for example the security desk) when they register.
 ADMIN_EMAILS = {e.strip().lower() for e in os.environ.get("ADMIN_EMAILS", "").split(",") if e.strip()}
 
+if USE_PG:
+    import psycopg
+    from psycopg.rows import dict_row
+
 app = Flask(__name__)
 
 
+class Database:
+    """Thin wrapper so the same SQL (written with ? placeholders) runs on SQLite and PostgreSQL."""
+
+    def __init__(self, conn):
+        self.conn = conn
+
+    def execute(self, sql, params=()):
+        if USE_PG:
+            sql = sql.replace("?", "%s")
+        return self.conn.execute(sql, params)
+
+    def commit(self):
+        self.conn.commit()
+
+    def close(self):
+        self.conn.close()
+
+
+def connect():
+    if USE_PG:
+        return Database(psycopg.connect(DATABASE_URL, row_factory=dict_row))
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return Database(conn)
+
+
+# SQLite's LIKE ignores case; PostgreSQL needs ILIKE for the same behaviour.
+LIKE = "ILIKE" if USE_PG else "LIKE"
+
+PG_SCHEMA = (
+    """
+    CREATE TABLE IF NOT EXISTS users (
+        id            SERIAL PRIMARY KEY,
+        name          TEXT NOT NULL,
+        email         TEXT NOT NULL UNIQUE,
+        phone         TEXT NOT NULL DEFAULT '',
+        password_hash TEXT NOT NULL,
+        is_admin      INTEGER NOT NULL DEFAULT 0,
+        created_at    TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS')
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS items (
+        id            SERIAL PRIMARY KEY,
+        type          TEXT NOT NULL,
+        name          TEXT NOT NULL,
+        description   TEXT NOT NULL,
+        location      TEXT NOT NULL,
+        contact       TEXT NOT NULL,
+        reporter_name TEXT NOT NULL DEFAULT '',
+        collect_at    TEXT NOT NULL DEFAULT '',
+        resolved      INTEGER NOT NULL DEFAULT 0,
+        user_id       INTEGER REFERENCES users(id),
+        created_at    TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS')
+    )
+    """,
+)
+
+
 def init_db():
+    if USE_PG:
+        init_postgres()
+        return
     os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    db = sqlite3.connect(DB_PATH)
+    db = connect()
     db.execute(
         """
         CREATE TABLE IF NOT EXISTS users (
@@ -61,6 +132,24 @@ def init_db():
     db.close()
 
 
+def init_postgres():
+    # The database pod may still be starting, so retry for a while before giving up.
+    for attempt in range(30):
+        try:
+            db = connect()
+            break
+        except psycopg.OperationalError:
+            if attempt == 29:
+                raise
+            time.sleep(2)
+    # Several replicas start at once; the advisory lock makes only one create the tables at a time.
+    db.execute("SELECT pg_advisory_xact_lock(7311)")
+    for ddl in PG_SCHEMA:
+        db.execute(ddl)
+    db.commit()
+    db.close()
+
+
 def load_secret_key():
     """Use SECRET_KEY if set, otherwise create one next to the database.
 
@@ -90,8 +179,7 @@ app.config.update(
 
 def get_db():
     if "db" not in g:
-        g.db = sqlite3.connect(DB_PATH)
-        g.db.row_factory = sqlite3.Row
+        g.db = connect()
     return g.db
 
 
@@ -180,7 +268,7 @@ def index():
         query += " AND items.type = ?"
         params.append(item_type)
     if search:
-        query += " AND (items.name LIKE ? OR items.description LIKE ? OR items.location LIKE ?)"
+        query += f" AND (items.name {LIKE} ? OR items.description {LIKE} ? OR items.location {LIKE} ?)"
         params += [f"%{search}%"] * 3
     query += " ORDER BY items.resolved, items.id DESC"
 
@@ -212,13 +300,13 @@ def register():
         return render_template("register.html", form=form, error=error), 400
 
     db = get_db()
-    cursor = db.execute(
-        "INSERT INTO users (name, email, phone, password_hash, is_admin) VALUES (?, ?, ?, ?, ?)",
+    new_id = db.execute(
+        "INSERT INTO users (name, email, phone, password_hash, is_admin) VALUES (?, ?, ?, ?, ?) RETURNING id",
         (form["name"], email, form["phone"], generate_password_hash(password), int(email in ADMIN_EMAILS)),
-    )
+    ).fetchone()["id"]
     db.commit()
     session.clear()
-    session["user_id"] = cursor.lastrowid
+    session["user_id"] = new_id
     return redirect(url_for("index"))
 
 

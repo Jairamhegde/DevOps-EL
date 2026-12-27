@@ -3,10 +3,14 @@ kind: Deployment
 metadata:
   name: lost-found
 spec:
-  # SQLite is a single file, so only one pod may use it at a time.
-  replicas: 1
+  # Start with two pods. The HorizontalPodAutoscaler (hpa.yaml) then adds or removes pods.
+  replicas: 2
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      # Start one new pod first and never drop below the desired count, so updates have no downtime.
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: lost-found
@@ -15,8 +19,6 @@ spec:
       labels:
         app: lost-found
     spec:
-      securityContext:
-        fsGroup: 1000
       containers:
         - name: lost-found
           image: lost-found:1.0
@@ -34,17 +36,26 @@ spec:
                 secretKeyRef:
                   name: lost-found-secret
                   key: SECRET_KEY
-          volumeMounts:
-            - name: data
-              mountPath: /data
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lost-found-db
+                  key: POSTGRES_PASSWORD
+            # $(POSTGRES_PASSWORD) is filled in by Kubernetes from the variable above.
+            - name: DATABASE_URL
+              value: postgresql://lostfound:$(POSTGRES_PASSWORD)@postgres:5432/lostfound
           readinessProbe:
             httpGet:
               path: /health
               port: 5000
+            periodSeconds: 5
           livenessProbe:
             httpGet:
               path: /health
               port: 5000
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            failureThreshold: 6
           resources:
             requests:
               cpu: 50m
@@ -52,7 +63,3 @@ spec:
             limits:
               cpu: 250m
               memory: 256Mi
-      volumes:
-        - name: data
-          persistentVolumeClaim:
-            claimName: lost-found-data

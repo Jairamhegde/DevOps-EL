@@ -5,23 +5,100 @@
 
   vars:
     project_dir: "{{ playbook_dir }}/.."
-    image: lost-found:1.0
+    k8s_dir: "{{ project_dir }}/k8s"
     # Named on purpose, so the playbook can never deploy to the wrong cluster.
     kube_context: docker-desktop
+    namespace: default
+    kubectl: "kubectl --context {{ kube_context }} --namespace {{ namespace }}"
+
+    # Image: built from app/ and tagged with the Git commit (for example lost-found:3f2a9c1).
+    # Set registry (for example ghcr.io/jairamhegde) to push the image and let the cluster pull it.
+    image_name: lost-found
+    registry: ""
+    # Set build_image=false to deploy an image that CI has already pushed (use with image_tag).
+    build_image: true
+    image_tag: ""
+
     portal_name: Campus Lost & Found
+    # Only used in the final message. The port itself is set in k8s/service.yaml.
+    node_port: 30080
     # Comma-separated emails that become admins when they register, e.g. the security desk.
     admin_emails: ""
+    # The autoscaler needs metrics-server to read CPU use. Docker Desktop does not include it.
+    install_metrics_server: true
+    metrics_server_url: https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
 
   tasks:
+    #check kubernetes is reachable
     - name: Check the Kubernetes cluster is reachable
       ansible.builtin.command: kubectl --context {{ kube_context }} cluster-info
       changed_when: false
 
+    - name: Check whether the namespace exists
+      ansible.builtin.command: kubectl --context {{ kube_context }} get namespace {{ namespace }}
+      register: namespace_check
+      failed_when: false
+      changed_when: false
+
+    - name: Create the namespace
+      ansible.builtin.command: kubectl --context {{ kube_context }} create namespace {{ namespace }}
+      when: namespace_check.rc != 0
+
+      #check for metrics server for monitoring CPU usage and other things(used by autoscaler for ading or removing resource)
+    - name: Check whether metrics-server is installed
+      ansible.builtin.command: kubectl --context {{ kube_context }} --namespace kube-system get deployment metrics-server
+      register: metrics_check
+      failed_when: false
+      changed_when: false
+      when: install_metrics_server
+
+      #install metric server only if it wont exist
+    - name: Install metrics-server
+      ansible.builtin.command: kubectl --context {{ kube_context }} apply -f {{ metrics_server_url }}
+      when: install_metrics_server and metrics_check.rc != 0
+
+    # Docker Desktop's kubelet uses a self-signed certificate, so metrics-server must skip verifying it.
+    - name: Let metrics-server work with Docker Desktop's kubelet
+      ansible.builtin.command: >
+        kubectl --context {{ kube_context }} --namespace kube-system patch deployment metrics-server --type=json
+        -p '[{"op":"add","path":"/spec/template/spec/containers/0/args/-","value":"--kubelet-insecure-tls"}]'
+      when: install_metrics_server and metrics_check.rc != 0
+
+
+      # tag the image with current version , that will be pushed.
+    - name: Work out the image tag from the Git commit
+      ansible.builtin.command: git -C "{{ project_dir }}" describe --always --dirty
+      register: git_tag
+      failed_when: false
+      changed_when: false
+      when: image_tag == ""
+
+    # Uncommitted changes get a timestamp too, so every build has its own tag and starts a rolling update.
+    - name: Get a timestamp
+      ansible.builtin.command: date +%Y%m%d%H%M%S
+      register: stamp
+      changed_when: false
+
+    - name: Set the image tag
+      ansible.builtin.set_fact:
+        final_tag: >-
+          {{ image_tag if image_tag != '' else
+             ((git_tag.stdout ~ ('-' ~ stamp.stdout if git_tag.stdout.endswith('-dirty') else '')) if git_tag.rc == 0 else stamp.stdout) }}
+
+    - name: Build the full image name
+      ansible.builtin.set_fact:
+        image_ref: "{{ (registry + '/') if registry != '' else '' }}{{ image_name }}:{{ final_tag }}"
+
     - name: Build the Docker image
-      ansible.builtin.command: docker build -t {{ image }} "{{ project_dir }}/app"
+      ansible.builtin.command: docker build -t {{ image_ref }} "{{ project_dir }}/app"
+      when: build_image
+
+    - name: Push the image to the registry
+      ansible.builtin.command: docker push {{ image_ref }}
+      when: build_image and registry != ""
 
     - name: Check whether the session secret already exists
-      ansible.builtin.command: kubectl --context {{ kube_context }} get secret lost-found-secret
+      ansible.builtin.command: "{{ kubectl }} get secret lost-found-secret"
       register: secret_check
       failed_when: false
       changed_when: false
@@ -29,25 +106,62 @@
     # Created once and kept, so users stay logged in across deployments.
     - name: Create the session secret
       ansible.builtin.command: >
-        kubectl --context {{ kube_context }} create secret generic lost-found-secret
+        {{ kubectl }} create secret generic lost-found-secret
         --from-literal=SECRET_KEY={{ lookup('ansible.builtin.password', '/dev/null chars=ascii_letters,digits length=48') }}
       when: secret_check.rc != 0
 
+    - name: Check whether the database secret already exists
+      ansible.builtin.command: "{{ kubectl }} get secret lost-found-db"
+      register: db_secret_check
+      failed_when: false
+      changed_when: false
+
+    # Created once and kept, because PostgreSQL keeps the first password in its data directory.
+    - name: Create the database secret
+      ansible.builtin.command: >
+        {{ kubectl }} create secret generic lost-found-db
+        --from-literal=POSTGRES_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null chars=ascii_letters,digits length=32') }}
+      when: db_secret_check.rc != 0
+
     - name: Apply the app configuration
       ansible.builtin.command:
-        cmd: kubectl --context {{ kube_context }} apply -f -
+        cmd: "{{ kubectl }} apply -f -"
         stdin: "{{ lookup('ansible.builtin.template', 'configmap.yaml.j2') }}"
+      register: config_result
 
-    - name: Apply the storage, deployment and service
-      ansible.builtin.command: kubectl --context {{ kube_context }} apply -f "{{ project_dir }}/k8s"
+    - name: Apply the database, service and autoscaler
+      ansible.builtin.command: >
+        {{ kubectl }} apply -f "{{ k8s_dir }}/postgres.yaml" -f "{{ k8s_dir }}/service.yaml" -f "{{ k8s_dir }}/hpa.yaml"
 
-    - name: Restart the app to load the new image and configuration
-      ansible.builtin.command: kubectl --context {{ kube_context }} rollout restart deployment/lost-found
+    - name: Wait for the database to be ready
+      ansible.builtin.command: "{{ kubectl }} rollout status deployment/postgres --timeout=180s"
+      changed_when: false
+
+    # Puts the new image into the Deployment file locally, then applies it. A new image tag
+    # starts a rolling update: new pods start before old ones stop.
+    - name: Put the new image into the Deployment
+      ansible.builtin.command: kubectl set image --local -f "{{ k8s_dir }}/deployment.yaml" lost-found={{ image_ref }} -o yaml
+      register: deployment_yaml
+      changed_when: false
+
+    - name: Apply the Deployment (rolling update)
+      ansible.builtin.command:
+        cmd: "{{ kubectl }} apply -f -"
+        stdin: "{{ deployment_yaml.stdout }}"
+
+    - name: Record what was deployed (shown by rollout history)
+      ansible.builtin.command: >
+        {{ kubectl }} annotate deployment/lost-found --overwrite kubernetes.io/change-cause="Deploy {{ image_ref }}"
+
+    # Environment variables are only read at start-up, so a changed ConfigMap needs a restart.
+    - name: Restart the app when the configuration changed
+      ansible.builtin.command: "{{ kubectl }} rollout restart deployment/lost-found"
+      when: "'configured' in config_result.stdout"
 
     - name: Wait for the app to be ready
-      ansible.builtin.command: kubectl --context {{ kube_context }} rollout status deployment/lost-found --timeout=120s
+      ansible.builtin.command: "{{ kubectl }} rollout status deployment/lost-found --timeout=180s"
       changed_when: false
 
     - name: Show where the app is running
       ansible.builtin.debug:
-        msg: "Lost & Found portal is running at http://localhost:30080"
+        msg: "Lost & Found portal ({{ image_ref }}) is running at http://localhost:{{ node_port }}"

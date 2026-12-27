@@ -1,0 +1,60 @@
+services:
+  postgres-ci:
+    image: postgres:16-alpine
+    container_name: lost-found-postgres-ci
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: lostfound
+      POSTGRES_PASSWORD: testpw
+      POSTGRES_DB: lostfound
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lostfound -d lostfound"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - jenkins-ci
+
+  jenkins:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: lost-found-jenkins
+    restart: unless-stopped
+    ports:
+      # Bound to localhost only because Jenkins has Docker socket access for local builds.
+      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:50000:50000"
+    environment:
+      JAVA_OPTS: "-Djenkins.install.runSetupWizard=true"
+      KUBECONFIG: "/var/jenkins_home/.kube/config"
+      POSTGRES_TEST_URL: "postgresql://lostfound:testpw@postgres-ci:5432/lostfound"
+      APP_HEALTH_URL: "http://host.docker.internal:30080/health"
+    volumes:
+      - jenkins_home:/var/jenkins_home
+      # Allows Docker CLI inside Jenkins to build images using the host Docker Desktop daemon.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Read-only host kubeconfig; entrypoint copies and adapts 127.0.0.1 -> kubernetes.docker.internal.
+      - "${USERPROFILE:-${HOME}}/.kube/config:/host-kube/config:ro"
+      # Read-only mount of the project root so local demos work even before pushing to GitHub.
+      - "..:/repo:ro"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres-ci:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8080/login >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+    networks:
+      - jenkins-ci
+
+volumes:
+  jenkins_home:
+
+networks:
+  jenkins-ci:
+    driver: bridge

@@ -1,7 +1,7 @@
 # DevOps-Based Lost & Found Portal: Full Documentation
 
 Students post items they have lost or found, search the board, and contact each other to return them.
-The project also shows a complete DevOps flow: Docker, Kubernetes, Ansible and persistent storage.
+The project also shows a complete DevOps flow: Docker, Kubernetes (with autoscaling), Ansible and CI/CD.
 
 ## Features
 
@@ -25,77 +25,102 @@ The project also shows a complete DevOps flow: Docker, Kubernetes, Ansible and p
 | `/profile` | Logged-in users | Edit name and phone number |
 | `/report`, `/found` | Logged-in users | Post a lost or found item |
 | `/items/<id>/resolve` | Owner or admin | Close a post |
-| `/health` | Kubernetes | Readiness and liveness check |
+| `/health` | Kubernetes | Readiness and liveness check (also queries the database) |
 
 ## Data
 
-SQLite database stored at `/data/lost_found.db` on the persistent volume.
+The app stores data in **PostgreSQL** when `DATABASE_URL` is set (Kubernetes) and in a SQLite file
+(`DB_PATH`, default `data/lost_found.db`) when it is not (local runs and tests). The same SQL runs on both.
 
 - `users`: name, email (unique), phone, password hash, admin flag.
 - `items`: type, name, description, location, pickup spot, resolved flag, owner (`user_id`).
 
-Columns added in later versions are created automatically at start-up, so existing data is kept.
+On SQLite, columns added in later versions are created automatically at start-up. On PostgreSQL the tables are
+created at start-up under an advisory lock, so several pods starting together do not clash.
 
 ## Security
 
 - Passwords are hashed with Werkzeug, never stored as plain text.
 - Every form carries a CSRF token, and session cookies are HttpOnly and SameSite.
 - Ownership is checked on the server, so a hidden button is not the only protection.
-- The session key comes from a Kubernetes Secret created by Ansible, never from Git.
+- The session key and the database password come from Kubernetes Secrets created by Ansible, never from Git.
 
 | Requirement | Solution | Files |
 | --- | --- | --- |
 | Web application | Python Flask app | `app/app.py`, `app/templates/` |
 | Docker | Image that runs the app with gunicorn | `app/Dockerfile` |
-| Kubernetes | Deployment and NodePort Service | `k8s/deployment.yaml`, `k8s/service.yaml` |
-| Ansible | Playbook that configures and deploys the app | `ansible/playbook.yml` |
-| Login and secrets | Accounts in SQLite, session key in a Kubernetes Secret | `app/app.py`, `ansible/playbook.yml` |
-| Persistent storage | SQLite database on a PersistentVolumeClaim | `k8s/pvc.yaml` |
+| Kubernetes | Deployment (rolling updates), NodePort Service, PostgreSQL | `k8s/deployment.yaml`, `k8s/service.yaml`, `k8s/postgres.yaml` |
+| Autoscaling | Horizontal Pod Autoscaler, 2 to 5 pods at 70% CPU | `k8s/hpa.yaml` |
+| Ansible | Playbook that builds, configures and deploys the app | `ansible/playbook.yml` |
+| CI/CD (Cloud) | Tests, YAML/Ansible checks, Trivy scan, GHCR publish, optional CD | `.github/workflows/ci.yml` |
+| CI/CD (Self-hosted) | Jenkins server (`localhost:8081`) + declarative pipeline deploying to K8s | `Jenkinsfile`, `jenkins/` |
+| Tests | pytest, run on SQLite and PostgreSQL | `tests/test_app.py` |
+| Login and secrets | Accounts in the database, secrets in Kubernetes Secrets | `app/app.py`, `ansible/playbook.yml` |
+| Persistent storage | PostgreSQL data on a PersistentVolumeClaim | `k8s/postgres.yaml` |
 
 ## How it works
 
 ```text
-Browser -> Service (port 30080) -> Pod running Flask -> /data/lost_found.db -> Persistent volume
+Browser -> Service (port 30080) -> 2 to 5 app pods (Flask + gunicorn) -> postgres Service -> PostgreSQL pod -> Persistent volume
+                                          ^
+                          HPA adds or removes pods based on CPU (metrics-server)
 ```
 
-Ansible builds the image, sets the portal name in a ConfigMap, applies the Kubernetes files,
-and waits for the app to be ready.
+Ansible builds the image (tagged with the Git commit), installs metrics-server if missing, creates the secrets,
+sets the portal name in a ConfigMap, deploys PostgreSQL, rolls the app out, and waits for it to be ready.
 
 ## Project structure
 
 ```text
 app/       Flask app and Dockerfile
-k8s/       Kubernetes storage, deployment and service
+tests/     pytest tests
+k8s/       PostgreSQL, app deployment, service and autoscaler
 ansible/   Inventory, playbook and ConfigMap template
+jenkins/   Self-hosted Jenkins Docker Compose setup, Dockerfile, plugins and entrypoint
+Jenkinsfile Declarative Jenkins CI/CD pipeline
+.github/   GitHub Actions CI/CD workflow
 ```
 
-## Step 1: Run the app with Python
-
-Run from the project folder in PowerShell:
+## Step 1: Run the app and the tests with Python
 
 ```bash
-pip install -r app/requirements.txt
+pip install -r requirements-dev.txt
 ```
+
+```bash
+python -m unittest discover -s tests -p "test_unit.py" -v
+python -m pytest -q tests
+```
+
+Enable automatic test hooks on every local `git commit` and `git push` (after cloning):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+- **Pre-commit** (`.githooks/pre-commit`): runs `tests/test_unit.py` (`unittest`) and blocks commits on failure.
+- **Pre-push** (`.githooks/pre-push`): runs the full `pytest` suite (falling back to `unittest` if `pytest` is absent) and blocks pushes on failure.
 
 ```bash
 python app/app.py
 ```
 
-Open http://localhost:5000, then press `Ctrl+C` to stop.
+Open http://localhost:5000, then press `Ctrl+C` to stop. To run the tests against PostgreSQL, set
+`DATABASE_URL=postgresql://user:password@host/dbname` first.
 
 ## Step 2: Run the app with Docker
 
 Start Docker Desktop, then build the image:
 
 ```bash
-docker build -t lost-found:1.0 app
+docker build -t lost-found:dev app
 ```
 
 ```bash
-docker run --rm -p 8080:5000 -v lost-found-data:/data lost-found:1.0
+docker run --rm -p 8080:5000 lost-found:dev
 ```
 
-Open http://localhost:8080. Items stay in the `lost-found-data` volume after the container stops.
+Open http://localhost:8080. This container uses SQLite inside the container, so data is lost when it stops.
 
 ## Step 3: Enable Kubernetes
 
@@ -103,109 +128,161 @@ Open http://localhost:8080. Items stay in the `lost-found-data` volume after the
 2. Turn on Kubernetes and choose the **kubeadm** cluster type.
 3. Click **Apply** and wait until Kubernetes shows as running.
 
-Check the node is ready:
-
 ```bash
 kubectl --context docker-desktop get nodes
 ```
 
-## Step 4: Deploy with kubectl
+## Step 4: Deploy with Ansible
 
-This shows what Ansible automates in Step 5. The app reads its login key from a Secret, so create
-it first:
+Ansible runs on Linux, so on Windows it runs inside WSL (Ubuntu) with Docker Desktop's WSL integration.
 
 ```bash
-kubectl --context docker-desktop create secret generic lost-found-secret --from-literal=SECRET_KEY=$(openssl rand -hex 24)
+sudo apt update && sudo apt install -y ansible
 ```
 
 ```bash
-kubectl --context docker-desktop apply -f k8s
+cd "/mnt/d/Projects/Devops PBL"
 ```
 
 ```bash
-kubectl --context docker-desktop rollout status deployment/lost-found
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml
 ```
 
-Open http://localhost:30080.
-
-## Step 5: Deploy with Ansible
-
-Ansible runs on Linux, so on Windows it runs inside WSL.
-
-1. Install Ubuntu from PowerShell, then restart if asked:
-
-   ```bash
-   wsl --install -d Ubuntu
-   ```
-
-2. In Docker Desktop, go to **Settings > Resources > WSL Integration** and turn on **Ubuntu**.
-
-3. Open Ubuntu and install Ansible:
-
-   ```bash
-   sudo apt update && sudo apt install -y ansible
-   ```
-
-4. Check Ubuntu can see the cluster:
-
-   ```bash
-   kubectl config get-contexts
-   ```
-
-   If `docker-desktop` is not listed, link your Windows config. Replace `<windows-user>` with your
-   Windows user name:
-
-   ```bash
-   mkdir -p ~/.kube && ln -s /mnt/c/Users/<windows-user>/.kube/config ~/.kube/config
-   ```
-
-5. Run the playbook:
-
-   ```bash
-   cd "/mnt/d/Projects/Devops PBL"
-   ```
-
-   ```bash
-   ansible-playbook -i ansible/inventory.ini ansible/playbook.yml
-   ```
-
-To change the name shown on the portal:
+Useful options:
 
 ```bash
+# change the name shown on the portal
 ansible-playbook -i ansible/inventory.ini ansible/playbook.yml -e "portal_name='CSE Lost & Found'"
+
+# make a registered email an admin
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml -e "admin_emails=security@campus.edu"
+
+# deploy into another namespace (for a test copy)
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml -e namespace=lf-test
 ```
 
-## Step 6: Prove the data is persistent
+## Step 5: CI/CD (GitHub Actions + Jenkins)
 
-1. Open http://localhost:30080 and report an item.
-2. Delete the pod:
+### 5A. Cloud CI/CD with GitHub Actions
 
-   ```bash
-   kubectl --context docker-desktop delete pod -l app=lost-found
-   ```
+`.github/workflows/ci.yml` runs tests on **every push (all branches)**, **every pull request**, **merge queues (`merge_group`)**, and **PR merges** (via the resulting `push` event on the target branch), plus manual **Run workflow** dispatch. Image publishing and CD run only on `main`:
 
-3. Wait for the new pod:
+1. **test:** checks Python syntax, validates Kubernetes/Ansible YAML, runs `ansible-playbook --syntax-check`, runs `tests/test_unit.py` with `unittest`, runs the full `pytest` suite on SQLite and on a `postgres:16-alpine` service, and uploads JUnit XML reports.
+2. **image:** on pushes or manual runs on `main`, builds `app/Dockerfile`, scans it with Trivy (`aquasecurity/trivy-action@v0.36.0`, report-only for `HIGH,CRITICAL`), and pushes to `ghcr.io/<owner>/lost-found` with `sha-<commit>` and `latest` tags (`packages: write` is scoped strictly to this job).
+3. **deploy-render (optional CD):** enabled only when repo variable `RENDER_DEPLOY_ENABLED=true` and secret `RENDER_DEPLOY_HOOK_URL` are set.
+4. **deploy-k8s (optional CD):** enabled only when repo variable `K8S_SELF_HOSTED_ENABLED=true` and a `self-hosted` runner is connected.
 
-   ```bash
-   kubectl --context docker-desktop rollout status deployment/lost-found
-   ```
+> **Tip:** On GitHub, enable a branch protection rule for `main` requiring the `Static checks & tests` status check before merging a PR.
 
-4. Refresh the page. The item is still there, because the data is stored on the volume.
+To deploy an image that GitHub Actions has already pushed (make the package public, or add an image pull secret first):
+
+```bash
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \
+  -e registry=ghcr.io/<owner> -e build_image=false -e image_tag=sha-<commit>
+```
+
+To build locally and push to a registry yourself, set only `-e registry=ghcr.io/<owner>` after `docker login`.
+
+### 5B. Self-hosted CI/CD Server with Jenkins
+
+`jenkins/` runs a real Jenkins LTS controller (`http://127.0.0.1:8081`) pre-installed with Docker CLI, Buildx, `kubectl`, `ansible-core`, `PyYAML`, Python venv tools, and pipeline plugins, alongside an internal `postgres:16-alpine` CI database (`postgres-ci`).
+
+> **Security note:** Mounting `/var/run/docker.sock` gives Jenkins Docker-level privileges on your local machine. Jenkins is bound strictly to `127.0.0.1:8081` for local lab use.
+
+1. Start Docker Desktop with Kubernetes enabled, then start Jenkins:
+
+```bash
+docker compose -f jenkins/docker-compose.yml up -d --build
+```
+
+2. Retrieve the one-time unlock password:
+
+```bash
+docker exec lost-found-jenkins cat /var/jenkins_home/secrets/initialAdminPassword
+```
+
+3. Open http://localhost:8081, paste the password, choose **Skip plugin selection** (plugins are already pre-installed) or continue, and create your admin user.
+4. Click **New Item** -> enter `lost-found-pipeline` -> select **Pipeline** -> **OK**.
+5. Under **Pipeline**, choose **Pipeline script from SCM** -> **Git**:
+   - **After pushing to GitHub:** Repository URL `https://github.com/Jairamhegde/DepOps-EL.git`, Branch `*/main`, Script Path `Jenkinsfile`. (Optionally enable **Poll SCM** with `H/5 * * * *` or a GitHub webhook.)
+   - **Local demo before pushing:** Repository URL `/repo`, Branch `*/main`, Script Path `Jenkinsfile`. (Only committed changes in Git are built.)
+6. Click **Save**, then **Build Now** (after the first run, it shows **Build with Parameters** for `RUN_SECURITY_SCAN`, `PUSH_TO_REGISTRY`, `REGISTRY`, `DEPLOY_TO_K8S`, `PORTAL_NAME`, and `NAMESPACE`).
+
+To optionally push images from Jenkins to GHCR, add a **Username with password** credential with ID `ghcr-credentials` in **Manage Jenkins -> Credentials** (username: GitHub username, password: PAT with `write:packages`).
+
+`Jenkinsfile` runs these stages:
+
+1. **Checkout & Version** — computes `sha-<short-commit>-b<build>` image tag.
+2. **Install & Static Checks** — installs `requirements-dev.txt`, checks Python syntax, validates YAML, runs `ansible-playbook --syntax-check`.
+3. **Unit Tests**, **Test (SQLite)**, and **Test (PostgreSQL)** — runs `unittest` and `pytest`, archiving JUnit XML reports.
+4. **Build Docker Image** — builds `lost-found:<tag>` from `app/`.
+5. **Security Scan (Trivy)** — scans the built image with pinned `aquasec/trivy:0.77.0` (report-only).
+6. **Push Image to Registry** — optional, only when `PUSH_TO_REGISTRY` and `REGISTRY` are set.
+7. **Deploy to Kubernetes (Ansible)** — triggers a rolling update on `docker-desktop` without rebuilding the tested image.
+8. **Verify Health** — checks `kubectl rollout status` and `http://host.docker.internal:30080/health`.
+
+Stop Jenkins (keeps job history in the `jenkins_home` volume):
+
+```bash
+docker compose -f jenkins/docker-compose.yml down
+```
+
+## Step 6: Autoscaling
+
+The Horizontal Pod Autoscaler keeps between 2 and 5 pods and targets 70% of the requested CPU. It needs metrics-server,
+which the playbook installs (with `--kubelet-insecure-tls`, which Docker Desktop needs).
+
+```bash
+kubectl --context docker-desktop get hpa lost-found
+```
+
+```bash
+kubectl --context docker-desktop top pods
+```
+
+To see it scale, start some load and watch:
+
+```bash
+kubectl --context docker-desktop create deployment load-generator --image=busybox:1.36 --replicas=3 -- /bin/sh -c "while true; do wget -q -O- http://lost-found/ >/dev/null; done"
+kubectl --context docker-desktop get hpa lost-found --watch
+kubectl --context docker-desktop delete deployment load-generator
+```
+
+## Step 7: Rolling updates, rollbacks and persistence
+
+Every run of the playbook with a new image tag starts a rolling update: a new pod starts, becomes ready, and only then
+is an old pod stopped (`maxUnavailable: 0`), so users see no downtime.
+
+```bash
+kubectl --context docker-desktop rollout history deployment/lost-found
+```
+
+```bash
+kubectl --context docker-desktop rollout undo deployment/lost-found
+```
+
+To prove the data is persistent, post an item, delete the database pod, and refresh:
+
+```bash
+kubectl --context docker-desktop delete pod -l app=postgres
+```
+
+The item is still there because PostgreSQL stores its data on a PersistentVolumeClaim.
 
 ## Useful commands
 
 ```bash
-kubectl --context docker-desktop get pods,pvc,svc
+kubectl --context docker-desktop get pods,pvc,svc,hpa
 ```
 
 ```bash
 kubectl --context docker-desktop logs deployment/lost-found
 ```
 
-Remove the app but keep the data:
+Remove the app but keep the database data:
 
 ```bash
-kubectl --context docker-desktop delete -f k8s/deployment.yaml -f k8s/service.yaml
+kubectl --context docker-desktop delete -f k8s/deployment.yaml -f k8s/service.yaml -f k8s/hpa.yaml
 ```
 
 Remove everything, including all stored items:
@@ -216,18 +293,17 @@ kubectl --context docker-desktop delete -f k8s
 
 ## Design choices and limits
 
-- **One replica:** SQLite is a single file, so only one pod runs at a time. The app is briefly
-  unavailable during a restart. Running more replicas would need a database server such as PostgreSQL.
+- **PostgreSQL, not SQLite, on Kubernetes:** SQLite is a single file, so only one pod could use it. With PostgreSQL
+  every app pod shares one database, which makes several replicas, rolling updates and autoscaling safe.
+- **One database pod:** PostgreSQL itself runs as a single pod on a persistent volume, so the database is briefly unavailable
+  if its pod restarts and it is not replicated. A production setup would use a managed database or a replicated operator.
 - **Named cluster:** every command uses `--context docker-desktop`, so nothing is deployed to another
   cluster by mistake.
+- **Image tags:** images are tagged with the Git commit, so each deployment can be traced and rolled back.
 - **Accounts:** anyone can browse, but posting needs an account. Contact details are shown only to
-  logged-in users. Only the person who posted an item can mark it as resolved (found items) or
-  received (lost items), and this is enforced on the server. Admins can close any item. Make someone
-  an admin by listing their email in `admin_emails`, then registering with it:
-  `-e "admin_emails=security@campus.edu"`. Items posted before accounts existed have no owner, so
-  only admins can close them.
-- **Contact details:** users sign in with their email. A phone number is optional and is added on the
-  Profile page. Posts show the poster's current phone number, or their email if they have none, and
-  only to logged-in users.
-- **Not included:** password reset, email verification and login rate limiting.
-- **No HTTPS:** the app runs over plain HTTP.
+  logged-in users. Only the person who posted an item can close it, enforced on the server. Make someone
+  an admin by listing their email in `admin_emails`, then registering with it.
+- **Not included:** password reset, email verification, login rate limiting, HTTPS, and a Prometheus/Grafana stack
+  (only metrics-server, probes and `kubectl logs` are used for monitoring).
+- **Moving from the old SQLite version:** the older deployment kept its data in a SQLite file on the `lost-found-data`
+  volume. The PostgreSQL version starts with an empty database; the old volume is left untouched.

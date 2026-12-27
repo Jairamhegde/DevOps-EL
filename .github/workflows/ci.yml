@@ -1,0 +1,192 @@
+name: CI/CD
+
+# Tests and static checks run on every push (all branches), every PR, and PR merges (via push / merge_group).
+# Image build, Trivy scan, GHCR publish, and optional CD jobs run only on main.
+on:
+  push:
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Static checks & tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lostfound
+          POSTGRES_PASSWORD: testpw
+          POSTGRES_DB: lostfound
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U lostfound"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install Python test and validation tools
+        run: pip install -r requirements-dev.txt ansible-core PyYAML
+
+      - name: Check Python syntax
+        run: python -m py_compile app/app.py tests/test_app.py
+
+      - name: Validate Kubernetes and Ansible YAML
+        run: |
+          python - <<'EOF'
+          import glob, yaml
+          files = sorted(glob.glob('k8s/*.yaml') + ['ansible/playbook.yml'])
+          for path in files:
+              with open(path, 'r', encoding='utf-8') as f:
+                  list(yaml.safe_load_all(f))
+              print(f'OK: {path}')
+          EOF
+
+      - name: Check Ansible playbook syntax
+        run: ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --syntax-check
+
+      - name: Unit tests (unittest)
+        run: python -m unittest discover -s tests -p "test_unit.py" -v
+
+      - name: Full suite on SQLite (pytest)
+        run: pytest -q --junitxml=reports/sqlite.xml tests
+
+      - name: Full suite on PostgreSQL (pytest)
+        run: pytest -q --junitxml=reports/postgres.xml tests
+        env:
+          DATABASE_URL: postgresql://lostfound:testpw@localhost:5432/lostfound
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pytest-reports
+          path: reports/*.xml
+          if-no-files-found: ignore
+
+  image:
+    name: Build, scan & push image
+    needs: test
+    # Only publish from main (never from pull requests or feature-branch dispatches).
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_tag: ${{ steps.tag.outputs.sha_tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: tag
+        name: Compute immutable commit tag
+        run: echo "sha_tag=sha-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          # metadata-action automatically lowercases github.repository_owner for GHCR.
+          images: ghcr.io/${{ github.repository_owner }}/lost-found
+          # sha-<commit> is the traceable deployment tag; latest always tracks main.
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest
+
+      - name: Build image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          load: true
+          push: false
+          tags: lost-found:ci-scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: lost-found:ci-scan
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          # Report-only so upstream base-image CVEs stay visible without blocking lab demos.
+          exit-code: "0"
+
+      - name: Push image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: app
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+  deploy-render:
+    name: Deploy to Render
+    needs: image
+    # Opt-in: set repo variable RENDER_DEPLOY_ENABLED=true and secret RENDER_DEPLOY_HOOK_URL.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.RENDER_DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production
+    steps:
+      - name: Trigger Render deploy hook
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: |
+          if [ -z "$RENDER_DEPLOY_HOOK_URL" ]; then
+            echo "::error::RENDER_DEPLOY_HOOK_URL secret is missing."
+            exit 1
+          fi
+          curl --fail --silent --show-error -X POST "$RENDER_DEPLOY_HOOK_URL"
+          echo "Render deployment triggered successfully."
+
+  deploy-k8s:
+    name: Deploy to local Kubernetes (self-hosted)
+    needs: image
+    # Opt-in: set repo variable K8S_SELF_HOSTED_ENABLED=true when a self-hosted runner is connected.
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.K8S_SELF_HOSTED_ENABLED == 'true'
+    runs-on: self-hosted
+    timeout-minutes: 10
+    environment: local-k8s
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Deploy GHCR image with Ansible
+        env:
+          IMAGE_TAG: ${{ needs.image.outputs.image_tag }}
+          REPO_OWNER: ${{ github.repository_owner }}
+        run: |
+          OWNER_LOWER="$(echo "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
+          ansible-playbook -i ansible/inventory.ini ansible/playbook.yml \
+            -e "registry=ghcr.io/${OWNER_LOWER}" \
+            -e "build_image=false" \
+            -e "image_tag=${IMAGE_TAG}"

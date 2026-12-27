@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+PYTHON=""
+for candidate in \
+  "${REPO_ROOT}/.venv/bin/python" \
+  "${REPO_ROOT}/.venv/Scripts/python.exe" \
+  "${REPO_ROOT}/myenv/bin/python" \
+  "$(command -v python3 || true)" \
+  "$(command -v python || true)"; do
+  if [ -n "${candidate}" ] && [ -x "${candidate}" ] && "${candidate}" -c "import sys" >/dev/null 2>&1; then
+    PYTHON="${candidate}"
+    break
+  fi
+done
+
+if [ -z "${PYTHON}" ]; then
+  echo "ERROR: Python not found. Install Python 3.12+ to run pre-push tests."
+  exit 1
+fi
+
+if "${PYTHON}" -c "import pytest" >/dev/null 2>&1; then
+  echo "[pre-push] Running full test suite (pytest) with ${PYTHON} ..."
+  "${PYTHON}" -m pytest -q tests
+else
+  echo "[pre-push] pytest not found; running unittest suite with ${PYTHON} ..."
+  "${PYTHON}" -m unittest discover -s tests -p "test_unit.py" -v
+fi
