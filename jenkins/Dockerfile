@@ -44,6 +44,10 @@ COPY plugins.txt /usr/share/jenkins/ref/plugins.txt
 RUN chown jenkins:jenkins /usr/share/jenkins/ref/plugins.txt \
     && gosu jenkins jenkins-plugin-cli --plugin-file /usr/share/jenkins/ref/plugins.txt
 
+# Auto-create admin user and lost-found-pipeline job on first boot (no manual wizard).
+COPY init.groovy.d/ /usr/share/jenkins/ref/init.groovy.d/
+RUN chown -R jenkins:jenkins /usr/share/jenkins/ref/init.groovy.d/
+
 COPY entrypoint.sh /usr/local/bin/jenkins-entrypoint.sh
 RUN chmod 0755 /usr/local/bin/jenkins-entrypoint.sh
 

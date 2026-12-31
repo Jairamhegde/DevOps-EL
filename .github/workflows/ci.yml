@@ -44,16 +44,18 @@ jobs:
           cache-dependency-path: requirements-dev.txt
 
       - name: Install Python test and validation tools
-        run: pip install -r requirements-dev.txt ansible-core PyYAML
+        run: |
+          pip install -r requirements-dev.txt ansible-core PyYAML
+          ansible-galaxy collection install -r ansible/requirements.yml
 
       - name: Check Python syntax
-        run: python -m py_compile app/app.py tests/test_app.py
+        run: python -m py_compile app/*.py tests/*.py
 
       - name: Validate Kubernetes and Ansible YAML
         run: |
           python - <<'EOF'
           import glob, yaml
-          files = sorted(glob.glob('k8s/*.yaml') + ['ansible/playbook.yml'])
+          files = sorted(glob.glob('k8s/*.yaml') + ['ansible/playbook.yml', 'ansible/notify.yml', 'ansible/requirements.yml'])
           for path in files:
               with open(path, 'r', encoding='utf-8') as f:
                   list(yaml.safe_load_all(f))
@@ -61,10 +63,14 @@ jobs:
           EOF
 
       - name: Check Ansible playbook syntax
-        run: ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --syntax-check
+        run: |
+          ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --syntax-check
+          ansible-playbook -i ansible/inventory.ini ansible/notify.yml --syntax-check
 
       - name: Unit tests (unittest)
-        run: python -m unittest discover -s tests -p "test_unit.py" -v
+        run: |
+          python -m unittest discover -s tests -p "test_unit.py" -v
+          python -m unittest discover -s tests -p "test_step*.py" -v
 
       - name: Full suite on SQLite (pytest)
         run: pytest -q --junitxml=reports/sqlite.xml tests
@@ -147,6 +153,24 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+
+      - id: meta_notifier
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/lost-found-notifier
+          tags: |
+            type=sha,prefix=sha-,format=short
+            type=raw,value=latest
+
+      - name: Push notifier image to GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile.notifier
+          push: true
+          tags: ${{ steps.meta_notifier.outputs.tags }}
+          labels: ${{ steps.meta_notifier.outputs.labels }}
           cache-from: type=gha
 
   deploy-render:

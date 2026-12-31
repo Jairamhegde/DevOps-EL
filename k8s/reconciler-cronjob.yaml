@@ -1,0 +1,51 @@
+# Periodically reconciles DB desired item pod state against live cluster pods.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: lost-found-reconciler
+spec:
+  schedule: "*/2 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app: lost-found-reconciler
+        spec:
+          serviceAccountName: lost-found-app
+          automountServiceAccountToken: true
+          restartPolicy: OnFailure
+          containers:
+            - name: reconciler
+              image: lost-found:1.0
+              imagePullPolicy: IfNotPresent
+              command: ["python", "reconcile_pods.py"]
+              envFrom:
+                - configMapRef:
+                    name: lost-found-config
+                    optional: true
+              env:
+                - name: K8S_POD_MANAGER_ENABLED
+                  value: "true"
+                - name: K8S_NAMESPACE
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.namespace
+                - name: POSTGRES_PASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: lost-found-db
+                      key: POSTGRES_PASSWORD
+                - name: DATABASE_URL
+                  value: postgresql://lostfound:$(POSTGRES_PASSWORD)@postgres:5432/lostfound
+              resources:
+                requests:
+                  cpu: 25m
+                  memory: 48Mi
+                limits:
+                  cpu: 150m
+                  memory: 128Mi

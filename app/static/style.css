@@ -91,6 +91,11 @@ button.outline,
   border-color: var(--ink);
 }
 
+button.outline.danger {
+  color: var(--lost);
+  border-color: var(--lost);
+}
+
 button.link {
   min-height: 0;
   padding: 0;

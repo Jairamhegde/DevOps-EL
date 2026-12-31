@@ -7,3 +7,6 @@ reports/
 ~$*.docx
 *.docx
 myunderstanding.md
+.env
+
+/docs/LITERATURE_SURVEY.md

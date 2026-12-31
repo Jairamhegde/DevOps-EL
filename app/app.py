@@ -2,11 +2,14 @@ import functools
 import os
 import secrets
 import sqlite3
-import time
 
 from flask import (Flask, abort, flash, g, redirect, render_template, request,
                    session, url_for)
 from werkzeug.security import check_password_hash, generate_password_hash
+
+from db_common import (PG_SCHEMA, cancel_pending_jobs, enqueue_notification_job,
+                       init_postgres_schema, init_sqlite_schema, utc_now)
+from pod_manager import build_pod_manager_from_env, make_pod_name
 
 # All settings come from the environment, so Docker and Kubernetes can change them.
 # With DATABASE_URL set (Kubernetes) the app uses PostgreSQL, so many replicas can share one database.
@@ -46,108 +49,21 @@ class Database:
 def connect():
     if USE_PG:
         return Database(psycopg.connect(DATABASE_URL, row_factory=dict_row))
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return Database(conn)
 
 
 # SQLite's LIKE ignores case; PostgreSQL needs ILIKE for the same behaviour.
 LIKE = "ILIKE" if USE_PG else "LIKE"
 
-PG_SCHEMA = (
-    """
-    CREATE TABLE IF NOT EXISTS users (
-        id            SERIAL PRIMARY KEY,
-        name          TEXT NOT NULL,
-        email         TEXT NOT NULL UNIQUE,
-        phone         TEXT NOT NULL DEFAULT '',
-        password_hash TEXT NOT NULL,
-        is_admin      INTEGER NOT NULL DEFAULT 0,
-        created_at    TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS')
-    )
-    """,
-    """
-    CREATE TABLE IF NOT EXISTS items (
-        id            SERIAL PRIMARY KEY,
-        type          TEXT NOT NULL,
-        name          TEXT NOT NULL,
-        description   TEXT NOT NULL,
-        location      TEXT NOT NULL,
-        contact       TEXT NOT NULL,
-        reporter_name TEXT NOT NULL DEFAULT '',
-        collect_at    TEXT NOT NULL DEFAULT '',
-        resolved      INTEGER NOT NULL DEFAULT 0,
-        user_id       INTEGER REFERENCES users(id),
-        created_at    TEXT NOT NULL DEFAULT to_char(CURRENT_TIMESTAMP, 'YYYY-MM-DD HH24:MI:SS')
-    )
-    """,
-)
-
 
 def init_db():
     if USE_PG:
-        init_postgres()
+        init_postgres_schema(DATABASE_URL)
         return
-    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
-    db = connect()
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            name          TEXT NOT NULL,
-            email         TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
-            is_admin      INTEGER NOT NULL DEFAULT 0,
-            created_at    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    db.execute(
-        """
-        CREATE TABLE IF NOT EXISTS items (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            type        TEXT NOT NULL,
-            name        TEXT NOT NULL,
-            description TEXT NOT NULL,
-            location    TEXT NOT NULL,
-            contact     TEXT NOT NULL,
-            resolved    INTEGER NOT NULL DEFAULT 0,
-            created_at  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    # Older databases (on the persistent volume) lack some columns, so add them.
-    if "phone" not in {row[1] for row in db.execute("PRAGMA table_info(users)")}:
-        db.execute("ALTER TABLE users ADD COLUMN phone TEXT NOT NULL DEFAULT ''")
-    # Items posted before accounts existed have no owner, so only admins can close them.
-    existing = {row[1] for row in db.execute("PRAGMA table_info(items)")}
-    for column, ddl in (
-        ("reporter_name", "TEXT NOT NULL DEFAULT ''"),
-        ("collect_at", "TEXT NOT NULL DEFAULT ''"),
-        ("user_id", "INTEGER REFERENCES users(id)"),
-    ):
-        if column not in existing:
-            db.execute(f"ALTER TABLE items ADD COLUMN {column} {ddl}")
-    db.commit()
-    db.close()
-
-
-def init_postgres():
-    # The database pod may still be starting, so retry for a while before giving up.
-    for attempt in range(30):
-        try:
-            db = connect()
-            break
-        except psycopg.OperationalError:
-            if attempt == 29:
-                raise
-            time.sleep(2)
-    # Several replicas start at once; the advisory lock makes only one create the tables at a time.
-    db.execute("SELECT pg_advisory_xact_lock(7311)")
-    for ddl in PG_SCHEMA:
-        db.execute(ddl)
-    db.commit()
-    db.close()
+    init_sqlite_schema(DB_PATH)
 
 
 def load_secret_key():
@@ -170,6 +86,7 @@ def load_secret_key():
 
 
 init_db()
+pod_manager = build_pod_manager_from_env()
 app.config.update(
     SECRET_KEY=load_secret_key(),
     SESSION_COOKIE_HTTPONLY=True,
@@ -261,7 +178,7 @@ def index():
     # The contact shown on a post comes from the poster's profile, so it stays up to date.
     query = (
         "SELECT items.*, users.phone AS owner_phone, users.email AS owner_email, users.name AS owner_name"
-        " FROM items LEFT JOIN users ON users.id = items.user_id WHERE 1 = 1"
+        " FROM items LEFT JOIN users ON users.id = items.user_id WHERE items.deleted_at IS NULL"
     )
     params = []
     if item_type in ("lost", "found"):
@@ -372,14 +289,40 @@ def handle_report(item_type):
         return render_template("report.html", form=form, error=error, **template_args), 400
 
     form.setdefault("collect_at", "")
+    now = utc_now()
     db = get_db()
-    db.execute(
-        "INSERT INTO items (type, name, description, location, contact, reporter_name, collect_at, user_id)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    item_id = db.execute(
+        "INSERT INTO items (type, name, description, location, contact, reporter_name, collect_at, user_id, created_at)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         [item_type, form["name"], form["description"], form["location"], "",
-         g.user["name"], form["collect_at"], g.user["id"]],
-    )
+         g.user["name"], form["collect_at"], g.user["id"], now],
+    ).fetchone()["id"]
+    pod_name = ""
+    if pod_manager.enabled:
+        pod_name = make_pod_name(item_id)
+        db.execute(
+            "UPDATE items SET pod_name = ?, pod_state = 'pending_create' WHERE id = ?",
+            (pod_name, item_id),
+        )
+    enqueue_notification_job(db, item_id, "created", reminder_seq=0, now=now, use_pg=USE_PG)
     db.commit()
+
+    # Call K8s API outside the DB transaction so network latency never holds DB locks.
+    if pod_manager.enabled and pod_name:
+        result = pod_manager.create_pod({
+            "id": item_id,
+            "type": item_type,
+            "name": form["name"],
+            "location": form["location"],
+            "resolved": 0,
+            "pod_name": pod_name,
+        })
+        db.execute(
+            "UPDATE items SET pod_state = ?, pod_error = ?"
+            " WHERE id = ? AND resolved = 0 AND deleted_at IS NULL AND pod_state IN ('pending_create', 'capped')",
+            (result.state, result.error[:250], item_id),
+        )
+        db.commit()
     return redirect(url_for("index"))
 
 
@@ -399,14 +342,73 @@ def found():
 @login_required
 def resolve(item_id):
     db = get_db()
-    item = db.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
+    item = db.execute("SELECT * FROM items WHERE id = ? AND deleted_at IS NULL", (item_id,)).fetchone()
     if item is None:
         abort(404)
     # Checked on the server, so hiding the button is not the only protection.
     if not can_manage(item):
         abort(403)
-    db.execute("UPDATE items SET resolved = 1 WHERE id = ?", (item_id,))
+    pod_name = item["pod_name"] or ""
+    should_delete_pod = bool(pod_name) and item["pod_state"] != "deleted"
+    if should_delete_pod:
+        db.execute(
+            "UPDATE items SET resolved = 1, pod_state = 'pending_delete'"
+            " WHERE id = ? AND deleted_at IS NULL",
+            (item_id,),
+        )
+    else:
+        db.execute("UPDATE items SET resolved = 1 WHERE id = ? AND deleted_at IS NULL", (item_id,))
+    cancel_pending_jobs(db, item_id, event_types=("created", "reminder"), reason="item resolved")
     db.commit()
+
+    # Pods are deleted on resolve and on delete, outside the DB transaction.
+    if should_delete_pod and pod_manager.enabled:
+        result = pod_manager.delete_pod(pod_name)
+        db.execute(
+            "UPDATE items SET pod_state = ?, pod_error = ? WHERE id = ?",
+            (result.state, result.error[:250], item_id),
+        )
+        db.commit()
+    return redirect(url_for("index"))
+
+
+@app.route("/items/<int:item_id>/delete", methods=["POST"])
+@login_required
+def delete_item(item_id):
+    db = get_db()
+    item = db.execute("SELECT * FROM items WHERE id = ? AND deleted_at IS NULL", (item_id,)).fetchone()
+    if item is None:
+        abort(404)
+    if not can_manage(item):
+        abort(403)
+    now = utc_now()
+    pod_name = item["pod_name"] or ""
+    should_delete_pod = bool(pod_name) and item["pod_state"] != "deleted"
+    # Soft-delete keeps the row until the reconciler confirms the pod is gone.
+    if should_delete_pod:
+        cur = db.execute(
+            "UPDATE items SET deleted_at = ?, pod_state = 'pending_delete'"
+            " WHERE id = ? AND deleted_at IS NULL",
+            (now, item_id),
+        )
+    else:
+        cur = db.execute(
+            "UPDATE items SET deleted_at = ? WHERE id = ? AND deleted_at IS NULL",
+            (now, item_id),
+        )
+    if cur.rowcount == 0:
+        db.commit()
+        abort(404)
+    cancel_pending_jobs(db, item_id, event_types=("created", "reminder"), reason="item deleted")
+    db.commit()
+
+    if should_delete_pod and pod_manager.enabled:
+        result = pod_manager.delete_pod(pod_name)
+        db.execute(
+            "UPDATE items SET pod_state = ?, pod_error = ? WHERE id = ?",
+            (result.state, result.error[:250], item_id),
+        )
+        db.commit()
     return redirect(url_for("index"))
 
 

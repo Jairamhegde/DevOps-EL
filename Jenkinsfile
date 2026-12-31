@@ -43,6 +43,7 @@ pipeline {
 
     environment {
         IMAGE_NAME            = 'lost-found'
+        NOTIFIER_IMAGE_NAME   = 'lost-found-notifier'
         VENV_DIR              = '.ci-venv'
         CI_TOOLS_PYTHON       = '/opt/ci-tools/bin/python'
         POSTGRES_TEST_URL_TARGET = "${env.POSTGRES_TEST_URL ?: 'postgresql://lostfound:testpw@postgres-ci:5432/lostfound'}"
@@ -66,9 +67,13 @@ pipeline {
                     env.IMAGE_REF = (params.PUSH_TO_REGISTRY && reg)
                         ? "${reg}/${env.IMAGE_NAME}:${env.IMAGE_TAG}"
                         : "${env.IMAGE_NAME}:${env.IMAGE_TAG}"
+                    env.NOTIFIER_IMAGE_REF = (params.PUSH_TO_REGISTRY && reg)
+                        ? "${reg}/${env.NOTIFIER_IMAGE_NAME}:${env.IMAGE_TAG}"
+                        : "${env.NOTIFIER_IMAGE_NAME}:${env.IMAGE_TAG}"
 
-                    echo "Build tag : ${env.IMAGE_TAG}"
-                    echo "Image ref : ${env.IMAGE_REF}"
+                    echo "Build tag    : ${env.IMAGE_TAG}"
+                    echo "Image ref    : ${env.IMAGE_REF}"
+                    echo "Notifier ref : ${env.NOTIFIER_IMAGE_REF}"
                 }
             }
         }
@@ -83,12 +88,12 @@ pipeline {
                     "${VENV_DIR}/bin/pip" install --quiet -r requirements-dev.txt
 
                     echo "Checking Python syntax..."
-                    "${VENV_DIR}/bin/python" -m py_compile app/app.py tests/test_app.py
+                    "${VENV_DIR}/bin/python" -m py_compile app/*.py tests/*.py
 
                     echo "Validating Kubernetes and Ansible YAML..."
                     "${CI_TOOLS_PYTHON}" - <<'EOF'
 import glob, yaml
-files = sorted(glob.glob('k8s/*.yaml') + ['ansible/playbook.yml'])
+files = sorted(glob.glob('k8s/*.yaml') + ['ansible/playbook.yml', 'ansible/notify.yml', 'ansible/requirements.yml'])
 for path in files:
     with open(path, 'r', encoding='utf-8') as f:
         list(yaml.safe_load_all(f))
@@ -96,7 +101,9 @@ for path in files:
 EOF
 
                     echo "Checking Ansible playbook syntax..."
+                    ansible-galaxy collection install -r ansible/requirements.yml
                     ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --syntax-check
+                    ansible-playbook -i ansible/inventory.ini ansible/notify.yml --syntax-check
                 '''
             }
         }
@@ -107,6 +114,8 @@ EOF
                     set -euo pipefail
                     unset DATABASE_URL
                     "${VENV_DIR}/bin/python" -m unittest discover -s tests -p "test_unit.py" -v
+                    "${VENV_DIR}/bin/python" -m unittest discover -s tests -p "test_step*.py" -v
+                    "${CI_TOOLS_PYTHON}" -m unittest discover -s tests -p "test_step7_manifests.py" -v
                 '''
             }
         }
@@ -135,7 +144,9 @@ EOF
                 sh '''#!/usr/bin/env bash
                     set -euo pipefail
                     docker build -t "${IMAGE_REF}" app
+                    docker build -t "${NOTIFIER_IMAGE_REF}" -f Dockerfile.notifier .
                     docker image inspect "${IMAGE_REF}" --format 'Built {{.RepoTags}} (ID: {{.Id}}, Size: {{.Size}} bytes)'
+                    docker image inspect "${NOTIFIER_IMAGE_REF}" --format 'Built {{.RepoTags}} (ID: {{.Id}}, Size: {{.Size}} bytes)'
                 '''
             }
         }
@@ -179,6 +190,7 @@ EOF
 
                         echo "${REG_PASS}" | docker login "${REG_HOST}" -u "${REG_USER}" --password-stdin
                         docker push "${IMAGE_REF}"
+                        docker push "${NOTIFIER_IMAGE_REF}"
                         docker logout "${REG_HOST}" >/dev/null 2>&1 || true
                     '''
                 }
@@ -247,7 +259,22 @@ EOF
             sh 'rm -f .ci-extra-vars.json'
         }
         success {
-            echo "Pipeline succeeded for ${env.IMAGE_REF}. Rollback command: kubectl --context docker-desktop --namespace ${params.NAMESPACE} rollout undo deployment/lost-found"
+            script {
+                if (params.DEPLOY_TO_K8S) {
+                    def liveUrl = (env.APP_URL ?: 'http://localhost:30080').trim()
+                    echo "================================================================"
+                    echo "Pipeline succeeded for ${env.IMAGE_REF}"
+                    echo "Application is live at : ${liveUrl}"
+                    echo "Health endpoint        : ${liveUrl}/health"
+                    echo "Rollback command       : kubectl --context docker-desktop --namespace ${params.NAMESPACE} rollout undo deployment/lost-found"
+                    echo "================================================================"
+                } else {
+                    echo "================================================================"
+                    echo "Pipeline succeeded for ${env.IMAGE_REF} (DEPLOY_TO_K8S was unchecked)."
+                    echo "If deployed locally on Minikube: http://127.0.0.1:30080"
+                    echo "================================================================"
+                }
+            }
         }
         failure {
             echo "Pipeline failed for ${env.IMAGE_REF}. Check stage logs above; test reports are attached to the build."

@@ -11,9 +11,10 @@ The project also shows a complete DevOps flow: Docker, Kubernetes (with autoscal
 - **Contact details:** shown only to logged-in users. Each post shows the poster's phone number from
   their profile, or their email if they have not added one.
 - **Profile:** users can change their name and add an optional phone number.
-- **Closing a post:** only the poster (or an admin) can close it. Found items are marked "resolved" and
-  lost items "received".
-- **Admins:** can close any post, including old posts that have no owner.
+- **Closing or deleting a post:** only the poster (or an admin) can close or delete it. Found items are marked "resolved" and lost items "received", and both resolving and deleting remove the item's Kubernetes pod and cancel pending reminders.
+- **Per-item Kubernetes pods (when running on K8s):** every newly posted item creates a lightweight hardened `busybox:1.36` pod (`lf-item-<id>-<hex>`), reconciled every 2 minutes by a `CronJob` (`k8s/reconciler-cronjob.yaml`).
+- **Ansible notifications & 2-day reminders:** a dedicated single-replica worker (`lost-found-notifier`) runs `ansible/notify.yml` to notify every registered user on new posts and send a one-time reminder after 2 days (`REMINDER_DELAY_SECONDS`, default `172800`) if the item is still active.
+- **Admins:** can close or delete any post, including old posts that have no owner.
 
 ## Pages and routes
 
@@ -24,7 +25,8 @@ The project also shows a complete DevOps flow: Docker, Kubernetes (with autoscal
 | `/logout` | Logged-in users | Sign out |
 | `/profile` | Logged-in users | Edit name and phone number |
 | `/report`, `/found` | Logged-in users | Post a lost or found item |
-| `/items/<id>/resolve` | Owner or admin | Close a post |
+| `/items/<id>/resolve` | Owner or admin | Close a post, cancel pending notifications, and delete its item pod |
+| `/items/<id>/delete` | Owner or admin | Soft-delete a post from the board, cancel pending notifications, and delete its item pod |
 | `/health` | Kubernetes | Readiness and liveness check (also queries the database) |
 
 ## Data
@@ -33,7 +35,9 @@ The app stores data in **PostgreSQL** when `DATABASE_URL` is set (Kubernetes) an
 (`DB_PATH`, default `data/lost_found.db`) when it is not (local runs and tests). The same SQL runs on both.
 
 - `users`: name, email (unique), phone, password hash, admin flag.
-- `items`: type, name, description, location, pickup spot, resolved flag, owner (`user_id`).
+- `items`: type, name, description, location, pickup spot, resolved flag, owner (`user_id`), `pod_name`, `pod_state`, `pod_error`, `deleted_at`.
+- `notification_jobs`: DB outbox for `'created'` and `'reminder'` events (unique per `(item_id, event_type, reminder_seq)`).
+- `notification_deliveries`: per-recipient delivery log (unique per `(job_id, user_id)`) so retries never double-send.
 
 On SQLite, columns added in later versions are created automatically at start-up. On PostgreSQL the tables are
 created at start-up under an advisory lock, so several pods starting together do not clash.

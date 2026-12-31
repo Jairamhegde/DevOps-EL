@@ -1,0 +1,58 @@
+# Single-replica Ansible notifier worker. Runs with no Kubernetes ServiceAccount token.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lost-found-notifier
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: lost-found-notifier
+  template:
+    metadata:
+      labels:
+        app: lost-found-notifier
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: notifier
+          image: lost-found-notifier:1.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - configMapRef:
+                name: lost-found-config
+                optional: true
+            - secretRef:
+                name: lost-found-smtp
+                optional: true
+          env:
+            - name: HOME
+              value: /tmp
+            - name: ANSIBLE_HOME
+              value: /tmp/.ansible
+            - name: ANSIBLE_LOCAL_TEMP
+              value: /tmp/.ansible/tmp
+            - name: ANSIBLE_REMOTE_TEMP
+              value: /tmp/.ansible/tmp
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: lost-found-db
+                  key: POSTGRES_PASSWORD
+            - name: DATABASE_URL
+              value: postgresql://lostfound:$(POSTGRES_PASSWORD)@postgres:5432/lostfound
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 50m
+              memory: 96Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+      volumes:
+        - name: tmp
+          emptyDir: {}

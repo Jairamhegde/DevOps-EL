@@ -1,0 +1,26 @@
+# Least-privilege RBAC for per-item pod creation, listing, and deletion on resolve.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lost-found-app
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lost-found-pod-manager
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["create", "get", "list", "delete", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lost-found-pod-manager
+subjects:
+  - kind: ServiceAccount
+    name: lost-found-app
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: lost-found-pod-manager

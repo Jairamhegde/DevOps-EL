@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<body style="font-family: system-ui, -apple-system, sans-serif; color: #1c1b19; line-height: 1.5; max-width: 600px; margin: 0 auto; padding: 24px;">
+  <p style="margin: 0 0 12px; font-size: 13px; letter-spacing: 0.06em; text-transform: uppercase; font-weight: 600; color: {{ '#8a3b1e' if payload.item.type == 'lost' else '#1f4d3a' }};">
+    {% if payload.event_type == 'reminder' %}Reminder &middot; Still active &middot; {% endif %}{{ payload.item.type | upper | e }}
+  </p>
+  <h2 style="margin: 0 0 16px; font-weight: 500;">{{ payload.item.name | e }}</h2>
+  <p style="margin: 0 0 12px;">Hi {{ recipient.name | e }},</p>
+  <p style="margin: 0 0 16px;">
+    {% if payload.event_type == 'reminder' %}
+      This {{ payload.item.type | e }} item on {{ payload.portal_name | e }} is still active after 2 days. Please check if you have any information.
+    {% else %}
+      A new {{ payload.item.type | e }} item has just been posted on {{ payload.portal_name | e }}.
+    {% endif %}
+  </p>
+  <table style="width: 100%; border-collapse: collapse; margin: 0 0 20px;">
+    <tr><td style="padding: 6px 0; color: #6b6860; width: 120px;">Description</td><td style="padding: 6px 0;">{{ payload.item.description | e }}</td></tr>
+    <tr><td style="padding: 6px 0; color: #6b6860;">Location</td><td style="padding: 6px 0;">{{ payload.item.location | e }}</td></tr>
+    {% if payload.item.type == 'found' and payload.item.collect_at %}
+    <tr><td style="padding: 6px 0; color: #6b6860;">Collect at</td><td style="padding: 6px 0;">{{ payload.item.collect_at | e }}</td></tr>
+    {% endif %}
+    <tr><td style="padding: 6px 0; color: #6b6860;">Posted by</td><td style="padding: 6px 0;">{{ (payload.item.reporter_name or 'Campus user') | e }}</td></tr>
+  </table>
+  <p style="margin: 0 0 20px;">
+    <a href="{{ payload.portal_url | e }}" style="display: inline-block; padding: 10px 18px; background: #1f4d3a; color: #fff; text-decoration: none;">Open {{ payload.portal_name | e }}</a>
+  </p>
+  <p style="margin: 0; font-size: 12px; color: #6b6860;">Log in to view contact details. Sent automatically via Ansible.</p>
+</body>
+</html>

@@ -1,0 +1,171 @@
+---
+- name: Send Lost & Found notifications
+  hosts: local
+  gather_facts: false
+
+  vars:
+    payload_file: ""
+    result_file: ""
+    notification_channel: "{{ lookup('env', 'NOTIFICATION_CHANNEL') | default('log', true) }}"
+    notification_log_file: "{{ lookup('env', 'NOTIFICATION_LOG_FILE') | default('/tmp/lost_found_notifications.jsonl', true) }}"
+    smtp_host: "{{ lookup('env', 'SMTP_HOST') | default('mailpit', true) }}"
+    smtp_port: "{{ (lookup('env', 'SMTP_PORT') | default('1025', true)) | int }}"
+    smtp_from: "{{ lookup('env', 'SMTP_FROM') | default('noreply@campus.local', true) }}"
+    smtp_secure: "{{ lookup('env', 'SMTP_SECURE') | default('never', true) }}"
+    smtp_user: "{{ lookup('env', 'SMTP_USER') | default('', true) }}"
+    smtp_password: "{{ lookup('env', 'SMTP_PASSWORD') | default('', true) }}"
+    webhook_url: "{{ lookup('env', 'NOTIFICATION_WEBHOOK_URL') | default('', true) }}"
+
+  tasks:
+    - name: Validate required payload_file and result_file paths
+      ansible.builtin.assert:
+        that:
+          - payload_file | length > 0
+          - result_file | length > 0
+          - notification_channel in ['smtp', 'webhook', 'log']
+        fail_msg: "payload_file, result_file, and a valid notification_channel (smtp|webhook|log) are required."
+
+    - name: Load notification payload JSON safely
+      ansible.builtin.set_fact:
+        payload: "{{ lookup('file', payload_file) | from_json }}"
+      no_log: true
+
+    - name: Build sanitized subject line
+      ansible.builtin.set_fact:
+        notification_subject: "{{ payload.subject | regex_replace('[\\r\\n]+', ' ') | trim }}"
+        delivery_results: []
+
+    - name: Send individual SMTP email to each registered user
+      community.general.mail:
+        host: "{{ smtp_host }}"
+        port: "{{ smtp_port }}"
+        sender: "{{ smtp_from }}"
+        to: "{{ recipient.email }}"
+        subject: "{{ notification_subject }}"
+        subtype: html
+        body: "{{ lookup('ansible.builtin.template', playbook_dir + '/templates/notification_email.html.j2') }}"
+        secure: "{{ smtp_secure }}"
+        username: "{{ smtp_user if smtp_user | length > 0 else omit }}"
+        password: "{{ smtp_password if smtp_password | length > 0 else omit }}"
+        charset: utf-8
+      loop: "{{ payload.recipients }}"
+      loop_control:
+        loop_var: recipient
+        label: "{{ recipient.user_id }}"
+      register: smtp_results
+      ignore_errors: true
+      no_log: true
+      when: notification_channel == 'smtp'
+
+    - name: Record per-recipient SMTP results
+      ansible.builtin.set_fact:
+        delivery_results: >-
+          {{ delivery_results + [{
+            'user_id': r.recipient.user_id,
+            'email': r.recipient.email,
+            'status': 'failed' if (r.failed | default(false)) else 'sent',
+            'error': ((r.msg | default('')) | string)[:200] if (r.failed | default(false)) else ''
+          }] }}
+      loop: "{{ smtp_results.results | default([]) }}"
+      loop_control:
+        loop_var: r
+        label: "{{ r.recipient.user_id }}"
+      no_log: true
+      when: notification_channel == 'smtp'
+
+    - name: Send notification via webhook
+      ansible.builtin.uri:
+        url: "{{ webhook_url }}"
+        method: POST
+        body_format: json
+        body:
+          subject: "{{ notification_subject }}"
+          event_type: "{{ payload.event_type }}"
+          portal_name: "{{ payload.portal_name }}"
+          portal_url: "{{ payload.portal_url }}"
+          item:
+            id: "{{ payload.item.id }}"
+            type: "{{ payload.item.type }}"
+            name: "{{ payload.item.name }}"
+            description: "{{ payload.item.description }}"
+            location: "{{ payload.item.location }}"
+            collect_at: "{{ payload.item.collect_at | default('') }}"
+          recipient_count: "{{ payload.recipients | length }}"
+        status_code: [200, 201, 202, 204]
+        timeout: 15
+      register: webhook_result
+      ignore_errors: true
+      no_log: true
+      when: notification_channel == 'webhook' and (payload.recipients | length > 0)
+
+    - name: Record webhook delivery results
+      ansible.builtin.set_fact:
+        delivery_results: >-
+          {{ delivery_results + [{
+            'user_id': recipient.user_id,
+            'email': recipient.email,
+            'status': 'failed' if (webhook_result.failed | default(false)) else 'sent',
+            'error': ((webhook_result.msg | default('')) | string)[:200] if (webhook_result.failed | default(false)) else ''
+          }] }}
+      loop: "{{ payload.recipients }}"
+      loop_control:
+        loop_var: recipient
+        label: "{{ recipient.user_id }}"
+      no_log: true
+      when: notification_channel == 'webhook'
+
+    - name: Render plain-text notification entries for log channel
+      ansible.builtin.set_fact:
+        rendered_log_entries: >-
+          {{ (rendered_log_entries | default([])) + [{
+            'channel': 'log',
+            'event_type': payload.event_type,
+            'reminder_seq': payload.reminder_seq,
+            'item_id': payload.item.id,
+            'user_id': recipient.user_id,
+            'email': recipient.email,
+            'subject': notification_subject,
+            'body': lookup('ansible.builtin.template', playbook_dir + '/templates/notification_email.txt.j2')
+          }] }}
+      loop: "{{ payload.recipients }}"
+      loop_control:
+        loop_var: recipient
+        label: "{{ recipient.user_id }}"
+      no_log: true
+      when: notification_channel == 'log'
+
+    - name: Append rendered notifications to log file
+      ansible.builtin.lineinfile:
+        path: "{{ notification_log_file }}"
+        create: true
+        mode: "0600"
+        line: "{{ entry | to_json }}"
+      loop: "{{ rendered_log_entries | default([]) }}"
+      loop_control:
+        loop_var: entry
+        label: "{{ entry.user_id }}"
+      no_log: true
+      when: notification_channel == 'log'
+
+    - name: Record log channel delivery results
+      ansible.builtin.set_fact:
+        delivery_results: >-
+          {{ delivery_results + [{
+            'user_id': recipient.user_id,
+            'email': recipient.email,
+            'status': 'sent',
+            'error': ''
+          }] }}
+      loop: "{{ payload.recipients }}"
+      loop_control:
+        loop_var: recipient
+        label: "{{ recipient.user_id }}"
+      no_log: true
+      when: notification_channel == 'log'
+
+    - name: Write structured delivery results JSON
+      ansible.builtin.copy:
+        dest: "{{ result_file }}"
+        mode: "0600"
+        content: "{{ {'channel': notification_channel, 'results': delivery_results} | to_json }}"
+      no_log: true

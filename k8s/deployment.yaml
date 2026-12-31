@@ -19,6 +19,8 @@ spec:
       labels:
         app: lost-found
     spec:
+      serviceAccountName: lost-found-app
+      automountServiceAccountToken: true
       containers:
         - name: lost-found
           image: lost-found:1.0
@@ -30,6 +32,12 @@ spec:
                 name: lost-found-config
                 optional: true
           env:
+            - name: K8S_POD_MANAGER_ENABLED
+              value: "true"
+            - name: K8S_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # Signs login sessions. Created by the Ansible playbook, never stored in Git.
             - name: SECRET_KEY
               valueFrom:

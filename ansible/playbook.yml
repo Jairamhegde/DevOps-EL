@@ -14,6 +14,7 @@
     # Image: built from app/ and tagged with the Git commit (for example lost-found:3f2a9c1).
     # Set registry (for example ghcr.io/jairamhegde) to push the image and let the cluster pull it.
     image_name: lost-found
+    notifier_image_name: lost-found-notifier
     registry: ""
     # Set build_image=false to deploy an image that CI has already pushed (use with image_tag).
     build_image: true
@@ -22,8 +23,25 @@
     portal_name: Campus Lost & Found
     # Only used in the final message. The port itself is set in k8s/service.yaml.
     node_port: 30080
+    mailpit_node_port: 30025
     # Comma-separated emails that become admins when they register, e.g. the security desk.
     admin_emails: ""
+    # Per-item pod settings
+    item_pod_image: busybox:1.36
+    max_active_item_pods: 50
+    # Ansible notification settings (Mailpit deployed by default for safe local demos)
+    deploy_mailpit: false
+    notification_channel: smtp
+    portal_url: "http://localhost:{{ node_port }}"
+    reminder_delay_seconds: 172800   # change to 60 for a fast 1-minute demo
+    max_reminders_per_item: 1
+    notify_exclude_poster: "false"
+    smtp_host: smtp.gmail.com
+    smtp_port: 587
+    smtp_from: notify.10232@gmail.com
+    smtp_secure: starttls
+    smtp_user: ""
+    smtp_password: ""
     # The autoscaler needs metrics-server to read CPU use. Docker Desktop does not include it.
     install_metrics_server: true
     metrics_server_url: https://github.com/kubernetes-sigs/metrics-server/releases/latest/download/components.yaml
@@ -88,13 +106,22 @@
     - name: Build the full image name
       ansible.builtin.set_fact:
         image_ref: "{{ (registry + '/') if registry != '' else '' }}{{ image_name }}:{{ final_tag }}"
+        notifier_image_ref: "{{ (registry + '/') if registry != '' else '' }}{{ notifier_image_name }}:{{ final_tag }}"
 
     - name: Build the Docker image
       ansible.builtin.command: docker build -t {{ image_ref }} "{{ project_dir }}/app"
       when: build_image
 
+    - name: Build the notifier Docker image
+      ansible.builtin.command: docker build -t {{ notifier_image_ref }} -f "{{ project_dir }}/Dockerfile.notifier" "{{ project_dir }}"
+      when: build_image
+
     - name: Push the image to the registry
       ansible.builtin.command: docker push {{ image_ref }}
+      when: build_image and registry != ""
+
+    - name: Push the notifier image to the registry
+      ansible.builtin.command: docker push {{ notifier_image_ref }}
       when: build_image and registry != ""
 
     - name: Check whether the session secret already exists
@@ -123,19 +150,41 @@
         --from-literal=POSTGRES_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null chars=ascii_letters,digits length=32') }}
       when: db_secret_check.rc != 0
 
+    - name: Create or update SMTP credentials secret (only when provided)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        {{ kubectl }} create secret generic lost-found-smtp \
+          --from-literal=SMTP_USER="$SMTP_USER" \
+          --from-literal=SMTP_PASSWORD="$SMTP_PASSWORD" \
+          --dry-run=client -o yaml | {{ kubectl }} apply -f -
+      environment:
+        SMTP_USER: "{{ smtp_user }}"
+        SMTP_PASSWORD: "{{ smtp_password }}"
+      no_log: true
+      when: smtp_user != "" or smtp_password != ""
+
     - name: Apply the app configuration
       ansible.builtin.command:
         cmd: "{{ kubectl }} apply -f -"
         stdin: "{{ lookup('ansible.builtin.template', 'configmap.yaml.j2') }}"
       register: config_result
 
-    - name: Apply the database, service and autoscaler
+    - name: Apply RBAC, database, service and autoscaler
       ansible.builtin.command: >
-        {{ kubectl }} apply -f "{{ k8s_dir }}/postgres.yaml" -f "{{ k8s_dir }}/service.yaml" -f "{{ k8s_dir }}/hpa.yaml"
+        {{ kubectl }} apply -f "{{ k8s_dir }}/rbac.yaml" -f "{{ k8s_dir }}/postgres.yaml" -f "{{ k8s_dir }}/service.yaml" -f "{{ k8s_dir }}/hpa.yaml"
+
+    - name: Apply Mailpit (local SMTP catch-all + Web UI)
+      ansible.builtin.command: "{{ kubectl }} apply -f \"{{ k8s_dir }}/mailpit.yaml\""
+      when: deploy_mailpit
 
     - name: Wait for the database to be ready
       ansible.builtin.command: "{{ kubectl }} rollout status deployment/postgres --timeout=180s"
       changed_when: false
+
+    - name: Wait for Mailpit to be ready
+      ansible.builtin.command: "{{ kubectl }} rollout status deployment/mailpit --timeout=120s"
+      changed_when: false
+      when: deploy_mailpit
 
     # Puts the new image into the Deployment file locally, then applies it. A new image tag
     # starts a rolling update: new pods start before old ones stop.
@@ -149,19 +198,45 @@
         cmd: "{{ kubectl }} apply -f -"
         stdin: "{{ deployment_yaml.stdout }}"
 
+    - name: Put the new image into the pod reconciler CronJob
+      ansible.builtin.command: kubectl set image --local -f "{{ k8s_dir }}/reconciler-cronjob.yaml" reconciler={{ image_ref }} -o yaml
+      register: reconciler_yaml
+      changed_when: false
+
+    - name: Apply the pod reconciler CronJob
+      ansible.builtin.command:
+        cmd: "{{ kubectl }} apply -f -"
+        stdin: "{{ reconciler_yaml.stdout }}"
+
+    - name: Put the new image into the notifier Deployment
+      ansible.builtin.command: kubectl set image --local -f "{{ k8s_dir }}/notifier.yaml" notifier={{ notifier_image_ref }} -o yaml
+      register: notifier_yaml
+      changed_when: false
+
+    - name: Apply the notifier Deployment
+      ansible.builtin.command:
+        cmd: "{{ kubectl }} apply -f -"
+        stdin: "{{ notifier_yaml.stdout }}"
+
     - name: Record what was deployed (shown by rollout history)
       ansible.builtin.command: >
         {{ kubectl }} annotate deployment/lost-found --overwrite kubernetes.io/change-cause="Deploy {{ image_ref }}"
 
     # Environment variables are only read at start-up, so a changed ConfigMap needs a restart.
-    - name: Restart the app when the configuration changed
-      ansible.builtin.command: "{{ kubectl }} rollout restart deployment/lost-found"
+    - name: Restart the app and notifier when the configuration changed
+      ansible.builtin.command: "{{ kubectl }} rollout restart deployment/lost-found deployment/lost-found-notifier"
       when: "'configured' in config_result.stdout"
 
     - name: Wait for the app to be ready
       ansible.builtin.command: "{{ kubectl }} rollout status deployment/lost-found --timeout=180s"
       changed_when: false
 
+    - name: Wait for the notifier to be ready
+      ansible.builtin.command: "{{ kubectl }} rollout status deployment/lost-found-notifier --timeout=180s"
+      changed_when: false
+
     - name: Show where the app is running
       ansible.builtin.debug:
-        msg: "Lost & Found portal ({{ image_ref }}) is running at http://localhost:{{ node_port }}"
+        msg: >-
+          Lost & Found portal ({{ image_ref }}) is running at http://localhost:{{ node_port }}{% if deploy_mailpit %};
+          Mailpit notification inbox at http://localhost:{{ mailpit_node_port }}{% endif %}

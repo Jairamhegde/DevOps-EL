@@ -1,0 +1,15 @@
+Hi {{ recipient.name }},
+
+{% if payload.event_type == 'reminder' %}REMINDER: This {{ payload.item.type | upper }} item posted on {{ payload.portal_name }} has still been active for over 2 days.
+{% else %}A new {{ payload.item.type | upper }} item has been posted on {{ payload.portal_name }}.
+{% endif %}
+Item: {{ payload.item.name }}
+Type: {{ payload.item.type | upper }}
+Description: {{ payload.item.description }}
+Location: {{ payload.item.location }}
+{% if payload.item.type == 'found' and payload.item.collect_at %}Collect at: {{ payload.item.collect_at }}
+{% endif %}
+Posted by: {{ payload.item.reporter_name or 'Campus user' }}
+View details and contact info (login required): {{ payload.portal_url }}
+
+-- {{ payload.portal_name }}

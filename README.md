@@ -43,13 +43,17 @@ git config core.hooksPath .githooks
 
 ## Deploy to Kubernetes with Ansible
 
-Requires Docker Desktop (or a local cluster) with Kubernetes enabled, Ansible, and `kubectl`:
+Requires Docker Desktop (or Minikube — override with `-e kube_context=minikube`), Ansible (`community.general`), and `kubectl`:
 
 ```bash
+ansible-galaxy collection install -r ansible/requirements.yml
 ansible-playbook -i ansible/inventory.ini ansible/playbook.yml
 ```
 
-Open http://localhost:30080. The playbook builds the image (tagged with the Git commit), installs `metrics-server`, creates secrets once, deploys PostgreSQL and two app pods with a rolling update, and configures a Horizontal Pod Autoscaler (2 to 5 pods).
+Open http://localhost:30080 (and Mailpit notification inbox at http://localhost:30025). The playbook builds both the web app and Ansible notifier images (tagged with the Git commit), installs `metrics-server`, creates secrets once, applies least-privilege RBAC, deploys PostgreSQL, Mailpit, the app (2–5 pods with HPA), the per-item pod reconciler `CronJob`, and the single-replica Ansible notifier `Deployment`.
+
+- **Per-item pods:** Every newly posted lost/found item creates a lightweight hardened `busybox:1.36` pod (`lf-item-<id>-<hex>`). Marking the item **resolved/received** or **deleting** it deletes its pod and cancels pending notifications.
+- **Ansible notifications & 2-day reminders:** Every newly registered post queues an Ansible notification to all registered users. Active items still unresolved after 2 days (`REMINDER_DELAY_SECONDS`, default `172800`) receive a one-time reminder. For a quick demo, override `-e reminder_delay_seconds=60`.
 
 ## Run CI/CD locally with Jenkins
 
