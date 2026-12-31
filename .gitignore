@@ -5,5 +5,5 @@ myenv/
 .pytest_cache/
 reports/
 ~$*.docx
-
+*.docx
 myunderstanding.md
